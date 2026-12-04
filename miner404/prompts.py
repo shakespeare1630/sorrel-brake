@@ -77,18 +77,20 @@ GENERATE_CHAIN = "\n\n".join([
     _GUIDANCE_CHAIN,
 ])
 
+# System text for a photo that shows a long thin object slanting across it (chosen by photo.slanted_long_object, no calls).
+_SLANT_ANCHOR = "- Scale only uniformly:"
+_SLANT = ("- A long thin object that itself runs diagonally across the photo (a utensil, tool, rod, tube or handheld device)\n"
+          "  keeps the slant the photo shows. Build it along X as above, then turn the whole object about the Z axis by the\n"
+          "  angle its long axis makes with the horizontal in the photo, so the end that is higher in the photo is higher in\n"
+          "  the model too, on the same side. Do not slant an object the photo shows level or upright.\n")
+assert GENERATE_CHAIN.count(_SLANT_ANCHOR) == 1
+GENERATE_CHAIN_SLANT = GENERATE_CHAIN.replace(_SLANT_ANCHOR, _SLANT + _SLANT_ANCHOR, 1)
+assert GENERATE_CHAIN_SLANT != GENERATE_CHAIN
+
 TARGET_PROPORTIONS = (TARGET + " Start from the proportions: estimate the width, height and depth of every major part "
                       "relative to the whole object, write them as named constants, and derive every part from them.")
 TARGET_INVENTORY = (TARGET + " Start with a short comment listing every visible part with its count, color and material, "
                     "then build each one in place.")
-TARGET_SILHOUETTE = (TARGET + " Start from the outline: write down the outline the photo shows and the outline the object must have from the side, "
-                     "as named sizes and key points, make the main shapes match those outlines first, and only then add the smaller parts.")
-TARGET_MATERIALS = (TARGET + " Start from the surfaces: for every visible part write down its material and its color as they look under neutral light "
-                    "(base color, metal or not, shiny or matte, the direction of any brushing or grain) as named constants, and build each part with them.")
-TARGET_LAYOUT = (TARGET + " Start from the layout in depth: decide for every part which one is in front of which, how deep each one sits and where the "
-                 "parts touch, write those positions as named constants, and place every part from them.")
-DRAFT_TARGETS = {"plain": TARGET, "proportions": TARGET_PROPORTIONS, "inventory": TARGET_INVENTORY, "silhouette": TARGET_SILHOUETTE,
-                 "materials": TARGET_MATERIALS, "layout": TARGET_LAYOUT}
 
 REWRITE = """Improve the current module so it matches the target more closely. Every visible difference costs points.
 The images above are the target, then the current module close up from the judge's four front cameras in this order:
@@ -115,6 +117,17 @@ code), then exactly one ```javascript fenced code block with the complete improv
 
 Current module:
 {source}"""
+
+PLAYBOOK = (
+    "\n\nHow this judge scores, measured on renders like these. Use it to choose what to fix now:\n"
+    "- Biggest gain: put each key part where the photo has it and at the photo's angle. A part shifted by 3% of the "
+    "object's size or tilted 10 degrees is already a clear loss, so move and turn parts boldly until they line up with "
+    "the photo.\n"
+    "- Next: give a key part its photo size when it is plainly off. 15% is visible, and too big is worse than too small.\n"
+    "- Losses to avoid: a part the photo does not show (worse than leaving one out), deleting a part the photo has, a "
+    "simplified pattern or print, a shifted hue, a washed-out color, a changed lightness, more shine or metal than the "
+    "photo.\n"
+    "- No effect: parts under about 2% of the object's size.")
 
 REWRITE_FOCUS = {
     "": "",
@@ -346,3 +359,21 @@ def tr_schema() -> dict:
     return {"format": {"type": "json_schema", "name": "visible_text", "strict": True, "schema": {
         "type": "object", "additionalProperties": False, "required": ["texts"],
         "properties": {"texts": {"type": "array", "items": item}}}}}
+
+
+# the object-class read before the drafts (pipeline.read_class; not asked for a photo of a long thin object slanting
+# across it); rounds 3 and 5 carry the short guide on which differences matter most only for a "soft" object
+CLASS_SYSTEM = "You sort the main object of a product photo into one of two groups. Reply with JSON only."
+CLASS_USER = ("Which group does the main object in this photo belong to?\n"
+              "hard: an electronic device or machine (a phone, computer, camera, headphones, speaker, appliance or other "
+              "gadget), a musical instrument, a vehicle (a car, truck, motorbike, bicycle, boat, aircraft, train or "
+              "similar) or a hand tool (a hammer, wrench, screwdriver, pliers, saw, drill or similar).\n"
+              "soft: everything else, for example food, plants, animals and other organic things, plush and other toys, "
+              "books and printed items, buildings, containers, lamps and other lighting, kitchenware, furniture, "
+              "jewellery and decorations.")
+
+
+def class_schema() -> dict:
+    return {"format": {"type": "json_schema", "name": "object_class", "strict": True, "schema": {
+        "type": "object", "additionalProperties": False, "required": ["class"],
+        "properties": {"class": {"type": "string", "enum": ["hard", "soft"]}}}}}

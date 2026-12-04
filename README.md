@@ -1,7 +1,7 @@
 # Photo-guided Three.js models
 
-Differently focused drafts are requested through the competition witness and rendered beside the prompt photo; the
-leading ones are rewritten from an ordered list of parts until one module is returned within the per-prompt limits.
+The miner builds a single draft through the competition witness, checks its renders against the prompt photo and
+improves it round after round, keeping a change only when the renders get closer, within the per-prompt limits.
 
 Entry point: `main.py` -> `async generate(image, seed, witness) -> str | None`. The plan is in `miner404/versions.py`.
 

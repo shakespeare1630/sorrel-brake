@@ -20,7 +20,7 @@ from openai.types.responses import Response, ResponseInputParam
 from openai.types.responses.response_create_params import ResponseCreateParamsBase
 from witness_client import ExchangePending, RenderOptions, RenderRejected, RenderUnavailable, WitnessError
 
-from . import patch, prompts
+from . import patch, photo, prompts
 from .powfix import fix_unary_pow
 from .budget import CREDIT_LIMIT, PRICING, SAFETY, Budget, worst_case
 from .fallback import fallback_module
@@ -53,10 +53,15 @@ SELECT_ID = 9000
 FINAL_SELECT_ID = 9800
 TEXT_READ_ID = 9985  # the text read-out before the drafts
 TEXT_CHECK_ID = 9984  # a second, independent text read; only items both reads agree on are passed on
+CLASS_READ_ID = 9986  # the object-class read after the text read (read_class)
 CHECK_ID = 9950
 CRITIQUE_ID = 9400
 JUDGE_DRAW = 0.7
 CHECK_SEVERITY = 5
+GATE_ANGLES = ("slightly left of the front", "slightly right of the front")  # the step gate's asks, in order
+TAIL_MAX_OUTPUT = 20000  # output cap of a tail round's patch rewrite
+TAIL_ASK_MAX_OUTPUT = 2000  # output cap of a tail round's gate ask
+TAIL_KEEP_CALLS = 2  # calls a tail round leaves unused
 
 FRONT_JUDGE = RenderOptions(thetas=(30, 330, 0, 0), phis=(0, 0, 15, -30), img_size=1024, gap=0, bg_color="ffffff",
                             lighting="neutral")
@@ -235,7 +240,7 @@ function __bake404(THREE, root) {
   root.traverse(function (node) {
     if (node.geometry && node.geometry.attributes.position && !node.isInstancedMesh) vertices += node.geometry.attributes.position.count;
   });
-  if (vertices > 200000) return;
+  if (vertices > 250000) return;
   const instance = new THREE.Matrix4();
   const offset = new THREE.Matrix4();
   const places = new Map();
@@ -488,6 +493,7 @@ class Step:
     patch: bool = False
     info: tuple[str, ...] = ()
     nudge: str = ""  # appended to the rewrite request (metal / colour steps)
+    gate_views: int = 2  # front views the step gate asks: 2 = left and right, 1 = left only (current module first)
 
 
 @dataclass(frozen=True)
@@ -501,6 +507,7 @@ class StagePlan:
     merge_others: int = 2
     merge_rounds: int = 1
     render_cap: int = 0
+    tail: tuple[Step, ...] = ()  # patch rounds after the last step, outside the planner (run_tail)
 
 
 @dataclass
@@ -575,6 +582,13 @@ class Pipeline:
         self.wrapper = WRAPPER
         self.closeup: list[dict[str, Any]] = []
         self.instructions = prompts.GENERATE_CHAIN
+        self.slant_routed = False  # True below when the photo shows a long thin object slanting across it
+        try:
+            if photo.slanted_long_object(image):  # a long thin object slanting across the photo keeps that slant (no calls)
+                self.instructions = prompts.GENERATE_CHAIN_SLANT
+                self.slant_routed = True
+        except Exception:  # noqa: BLE001  the photo check only picks the system text; never let it cost a module
+            pass
         self.astra_cap = ASTRA_MAX_OUTPUT
         self.patch_ratios: list[float] = []
         self.end_reserve = 0.0
@@ -716,18 +730,23 @@ class Pipeline:
                 continue
         return found
 
-    def judge_pick(self, pool: ThreadPoolExecutor, parent: Candidate, child: Candidate, request_id: int, index: int = 0) -> bool:
-        if len(parent.shots) < 2 or len(child.shots) < 2:
-            return False
+    def ask_call(self, request_id: int, first: bytes, second: bytes, angle: str, max_output: int = GATE_MAX_OUTPUT) -> Call:
         image = lambda b: {"type": "input_image", "image_url": data_url(b), "detail": "high"}
-        asks = ((parent.shots[0], child.shots[0], "slightly left of the front", True),
-                (child.shots[1], parent.shots[1], "slightly right of the front", False))
-        calls = [Call(request_id + offset, SOL, prompts.JUDGE_SYSTEM, [
+        return Call(request_id, SOL, prompts.JUDGE_SYSTEM, [
             {"type": "input_text", "text": "Reference image (target object):"}, self.target,
             {"type": "input_text", "text": "3D model 1:"}, image(first),
             {"type": "input_text", "text": "3D model 2:"}, image(second),
-            {"type": "input_text", "text": prompts.JUDGE_USER.format(angle_desc=angle)}], GATE_EFFORT, GATE_MAX_OUTPUT,
-            text=prompts.judge_schema()) for offset, (first, second, angle, _) in enumerate(asks)]
+            {"type": "input_text", "text": prompts.JUDGE_USER.format(angle_desc=angle)}], GATE_EFFORT, max_output,
+            text=prompts.judge_schema())
+
+    def judge_pick(self, pool: ThreadPoolExecutor, parent: Candidate, child: Candidate, request_id: int, index: int = 0,
+                   views: int = 2, max_output: int = GATE_MAX_OUTPUT) -> bool:
+        if len(parent.shots) < 2 or len(child.shots) < 2:
+            return False
+        asks = ((parent.shots[0], child.shots[0], GATE_ANGLES[0], True),
+                (child.shots[1], parent.shots[1], GATE_ANGLES[1], False))[:views]
+        calls = [self.ask_call(request_id + offset, first, second, angle, max_output)
+                 for offset, (first, second, angle, _) in enumerate(asks)]
         gaps = []
         notes = []
         for (_, _, angle, parent_first), reply in zip(asks, self.run_stage(pool, calls), strict=True):
@@ -804,7 +823,7 @@ class Pipeline:
 
     def module_call(self, request_id: int, model: str, effort: str, extra: list[dict[str, Any]],
                     start: str = "plain") -> Call:
-        target = prompts.DRAFT_TARGETS.get(start, prompts.TARGET)
+        target = prompts.TARGET_INVENTORY if start == "inventory" else prompts.TARGET_PROPORTIONS if start == "proportions" else prompts.TARGET
         content = [{"type": "input_text", "text": target}, self.target, *self.closeup, *extra]
         cap = self.astra_cap if model == ASTRA else EFFORT_MAX_OUTPUT.get(effort, GENERATE_MAX_OUTPUT)
         return Call(request_id, model, self.instructions, content, effort, cap)
@@ -837,7 +856,7 @@ class Pipeline:
         return candidate
 
     def modules(self, pool: ThreadPoolExecutor, calls: list[Call], names: list[str],
-                bases: dict[int, str] | None = None) -> list[Candidate | None]:
+                bases: dict[int, str] | None = None, hold: list[float] | None = None) -> list[Candidate | None]:
         results: list[Candidate | None] = [None] * len(calls)
         rejected: list[tuple[int, str, str]] = []
         for index, reply in enumerate(self.run_stage(pool, calls)):
@@ -863,6 +882,13 @@ class Pipeline:
                 {"type": "input_text", "text": prompts.REPAIR.format(errors=errors, source=raw)}])
             for index, raw, errors in rejected
         ]
+        if hold is not None:  # a tail round: a repair only while it and the round's gate asks fit, end reserve and kept calls left
+            admitted: list[tuple[tuple[int, str, str], Call]] = []
+            for item, call in zip(rejected, repairs, strict=True):
+                if self.budget.allows([*(estimate(c) for _, c in admitted), estimate(call), *hold], keep_calls=TAIL_KEEP_CALLS,
+                                      keep_credits=self.end_reserve):
+                    admitted.append((item, call))
+            rejected, repairs = [item for item, _ in admitted], [call for _, call in admitted]
         for (index, _, _), reply in zip(rejected, self.run_stage(pool, repairs), strict=True):
             raw = extract_source(reply.output_text) if reply is not None else None
             if raw is not None:
@@ -976,6 +1002,19 @@ class Pipeline:
                 "written here, letter by letter (keep unusual spellings), in the same place, colour, style and size, and keep all "
                 "of it in every version of the module; never drop text that another version had.\n" + "\n".join(lines))
 
+    def read_class(self, pool: ThreadPoolExecutor) -> str:
+        """Object-class read: one Sol call on the photo alone, at the select calls' effort and output cap. "hard" for a
+        device or electronics, a musical instrument, a vehicle or a hand tool, else "soft"; "soft" too when the call does
+        not fit the budget, the reply is not complete or it cannot be read."""
+        content = [{"type": "input_text", "text": prompts.CLASS_USER}, self.target]
+        call = Call(CLASS_READ_ID, SOL, prompts.CLASS_SYSTEM, content, SELECT_EFFORT, SELECT_MAX_OUTPUT, text=prompts.class_schema())
+        try:
+            reply = self.run_stage(pool, [call])[0]
+            found = json.loads(reply.output_text)["class"] if reply is not None else "soft"
+        except (ValueError, TypeError, KeyError, AttributeError):
+            return "soft"
+        return "hard" if found == "hard" else "soft"
+
     def run_stages(self, plan: StagePlan) -> str:
         self.plan = plan
         self.renderer.cap = plan.render_cap
@@ -988,6 +1027,12 @@ class Pipeline:
             block = self.read_text(pool)  # every module-writing call gets the photo's text, letter by letter
             if block:
                 self.instructions = self.instructions + block
+            # the short guide on which differences matter most (the end of the nudges of rounds 3 and 5, set in versions.py)
+            # stays only for a "soft" object: a long thin object slanting across the photo (no class read then) or a
+            # device, instrument, vehicle or hand tool runs every step without it
+            if self.slant_routed or self.read_class(pool) == "hard":
+                plan = self.plan = replace(plan, steps=tuple(replace(step, nudge=step.nudge.removesuffix(prompts.PLAYBOOK))
+                                                             for step in plan.steps))
             routed = list(plan.steps)
             calls = [self.module_call(DRAFT_ID + i, draft.model, draft.effort, [], draft.start)
                      for i, draft in enumerate(plan.drafts)]
@@ -1010,6 +1055,7 @@ class Pipeline:
             self.best_so_far = survivors[0].source
             steps = list(routed)
             survivors = self.run_steps(pool, survivors, routed, steps, 0, len(steps))
+            survivors = self.run_tail(pool, survivors)  # the plan's tail rounds, before the final select
             winner = self.select(pool, survivors, set(), 1, FINAL_SELECT_ID)[0]
             winner = self.unstretched(pool, winner)  # no non-uniform scale on the whole object in what is shipped
             shipped = self.unflagged(winner, [*survivors, *kept, *drafts])  # reject-only: never ship a flagged module
@@ -1031,6 +1077,53 @@ class Pipeline:
                 steps[index:] = self.fit_rest(list(routed), index, survivors[0])
             step = steps[index]
             survivors = self.advance(pool, survivors, step, index)
+            self.best_so_far = survivors[0].source
+        return survivors
+
+    def run_tail(self, pool: ThreadPoolExecutor, survivors: list[Candidate]) -> list[Candidate]:
+        """The plan's tail rounds, after its last step and before the final select: each a patch edit of every survivor
+        with the step's nudge and the gate notes, by the step's model and effort (its fallback when that call does not fit,
+        as in advance), capped at TAIL_MAX_OUTPUT, kept unless the step's gate (gate_views asks, each capped at
+        TAIL_ASK_MAX_OUTPUT) judges it worse. The tail is not in the planner's steps, so the rounds before it are planned
+        and run exactly as without it. A round runs only while the chain renders are under CHAIN_ROOM, no survivor is
+        flagged by the stretch checks, and its rewrites and all its gate asks fit the budget at their worst case with the
+        end reserve and TAIL_KEEP_CALLS calls kept; else the tail ends. A flagged rewrite is never kept."""
+        for number, step in enumerate(self.plan.tail):
+            index = len(self.plan.steps) + number
+            if self.renderer.over(CHAIN_ROOM) or any(_flagged(candidate.raw) for candidate in survivors):
+                break
+            calls: list[Call] = []
+            bases: dict[int, str] = {}
+            for position, parent in enumerate(survivors):
+                request_id = REWRITE_BASE * (index + 1) + 10 * position
+                extra = (self.gate_notes if "gate" in step.info else "") + step.nudge  # notes, then the step's own line
+                call = self.rewrite_call(request_id, *step.rewrites[0], parent, "", extra, step.patch)
+                call.max_output_tokens = TAIL_MAX_OUTPUT
+                if step.fallback and not self.fits(call):
+                    call = self.rewrite_call(request_id, *step.fallback, parent, "", extra, step.patch)
+                    call.max_output_tokens = TAIL_MAX_OUTPUT
+                if step.patch:
+                    bases[position] = parent.raw
+                calls.append(call)
+            asks = [estimate(self.ask_call(0, b"", b"", angle, TAIL_ASK_MAX_OUTPUT))
+                    for _ in survivors for angle in GATE_ANGLES[:step.gate_views]]  # run_stage's reserve per gate ask
+            if not self.budget.allows([*(estimate(call) for call in calls), *asks], keep_calls=TAIL_KEEP_CALLS,
+                                      keep_credits=self.end_reserve):
+                break
+            children = self.modules(pool, calls, [f"r{index}.{position}.0" for position in range(len(survivors))],
+                                    bases if step.patch else None, hold=asks)
+            kept = list(survivors)
+            for position, child in enumerate(children):
+                if child is None:
+                    continue
+                child.parent = survivors[position]
+                if not _flagged(child.raw) and self.judge_pick(pool, survivors[position], child,
+                                                               SELECT_ID + 10 * (index + 1) + 2 * position, index,
+                                                               step.gate_views, TAIL_ASK_MAX_OUTPUT):
+                    kept[position] = child
+                self.history.append((index, child.notes, kept[position] is child))
+                self.changes.append((index, code_changes(survivors[position].raw, child.raw), kept[position] is child))
+            survivors = kept
             self.best_so_far = survivors[0].source
         return survivors
 
@@ -1119,7 +1212,7 @@ class Pipeline:
         kept = list(survivors)
         for owner, child in zip(owners, children, strict=True):
             if child is not None:
-                if self.judge_pick(pool, survivors[owner], child, select_id + 2 * owner, index):
+                if self.judge_pick(pool, survivors[owner], child, select_id + 2 * owner, index, step.gate_views):
                     kept[owner] = child
                 self.history.append((index, child.notes, kept[owner] is child))
                 self.changes.append((index, code_changes(survivors[owner].raw, child.raw), kept[owner] is child))
@@ -1210,3 +1303,15 @@ def code_changes(old: str, new: str, limit: int = 10) -> str:
     if len(lines) > limit:
         shown.append(f"  ... and {len(lines) - limit} more changed lines")
     return "\n".join(shown) if shown else "  (no code change)"
+
+
+def estimate(call: Call) -> float:
+    """The worst-case credits run_stage reserves for a call."""
+    text_chars = len(call.instructions) + sum(len(c.get("text", "")) for c in call.content)
+    images = sum(1 for c in call.content if c["type"] == "input_image")
+    return worst_case(call.model, text_chars, images, call.max_output_tokens)
+
+
+def _flagged(raw: str) -> bool:
+    """The shipped-module check's flags (unflagged): a whole-object non-uniform scale, or one made by edits."""
+    return stretches_whole_object(raw) or stretches_by_edits(raw)
