@@ -1,3 +1,9 @@
+"""One prompt image: text read, draft, gated rewrite rounds, tail rounds and the shipped-module checks.
+
+Below the full per-prompt limit (budget.LOW_BUDGET, the switch described in budget.py) the planner, call admission,
+gates and tail rounds follow the reduced-budget rules. Every such place checks LOW_BUDGET (or a field set only below
+that limit: Call.reserve_output, Call.hard, Pipeline.cut). At the full limit each of them takes the standard path.
+"""
 from __future__ import annotations
 
 import difflib
@@ -8,7 +14,7 @@ import math
 import random
 import re
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -22,7 +28,8 @@ from witness_client import ExchangePending, RenderOptions, RenderRejected, Rende
 
 from . import patch, photo, prompts
 from .powfix import fix_unary_pow
-from .budget import CREDIT_LIMIT, PRICING, SAFETY, Budget, worst_case
+from .budget import (CREDIT_LIMIT, HARD_ROOM, LOW_BUDGET, PRICING, RESERVE_OUTPUT, SAFETY, Budget, exact_case,
+                     worst_case)
 from .fallback import fallback_module
 from .images import data_url, object_closeup, png_data_url, to_jpeg, view_sheet, zoomed_views
 from .stretch import stretches_by_edits, stretches_whole_object
@@ -53,7 +60,6 @@ SELECT_ID = 9000
 FINAL_SELECT_ID = 9800
 TEXT_READ_ID = 9985  # the text read-out before the drafts
 TEXT_CHECK_ID = 9984  # a second, independent text read; only items both reads agree on are passed on
-CLASS_READ_ID = 9986  # the object-class read after the text read (read_class)
 CHECK_ID = 9950
 CRITIQUE_ID = 9400
 JUDGE_DRAW = 0.7
@@ -62,6 +68,20 @@ GATE_ANGLES = ("slightly left of the front", "slightly right of the front")  # t
 TAIL_MAX_OUTPUT = 20000  # output cap of a tail round's patch rewrite
 TAIL_ASK_MAX_OUTPUT = 2000  # output cap of a tail round's gate ask
 TAIL_KEEP_CALLS = 2  # calls a tail round leaves unused
+VERTEX_LIMIT = 250000  # the validator's vertex cap
+VERTEX_GOAL = 240000  # a vertex repair asks for at most about this many vertices
+VERTEX_EFFORT = "high"  # a vertex repair edits the rejected module at this effort
+# Below the full limit (budget.LOW_BUDGET):
+GATE_LOW_MAX_OUTPUT = 4096  # a gate ask's output cap (its JSON reply stays far below it)
+# output tokens held for a module-writing call beyond the module it rewrites (a whole rewrite), and for a patch edit;
+# both are capped at RESERVE_OUTPUT's standard reserve. The requests keep their output caps.
+SIZED_EXTRA = {"high": 8000, "xhigh": 20000, "max": 30000}
+PATCH_HELD = {"high": 9000, "xhigh": 26000, "max": 26000}
+LATE_STEPS = (16, 15, 14, 13, 12, 11, 10, 9, 8)  # rounds 17-9 (step indexes): to high, then dropped, latest first
+MID_STEPS = (7, 6, 5, 4)  # rounds 8-5: to xhigh, then to high, then dropped, each pass latest first
+EARLY_STEPS = (3, 2, 1)  # rounds 4-2: to xhigh, then to high, after every move above
+ASTRA_STEPS = (6, 4, 1)  # rounds 7, 5, 2: from gpt-6-astra to xhigh once rounds 17-9 are at high, before any drop
+LOW_ROUND_COST = {("gpt-6.1-sol", "max"): (14600, 9125)}  # reasoning and other input tokens of a max round
 
 FRONT_JUDGE = RenderOptions(thetas=(30, 330, 0, 0), phis=(0, 0, 15, -30), img_size=1024, gap=0, bg_color="ffffff",
                             lighting="neutral")
@@ -151,6 +171,108 @@ function __mergeByMaterial404(THREE, root) {
   for (const mesh of merged) root.add(mesh);
 }
 
+function __vertices404(root) {
+  let count = 0;
+  root.traverse(function (node) {
+    if ((node.isMesh || node.isLine || node.isPoints) && node.geometry && node.geometry.attributes && node.geometry.attributes.position) {
+      count += node.geometry.attributes.position.count;
+    }
+  });
+  return count;
+}
+
+function __like404(array, size) {
+  return array instanceof Float32Array ? new Float32Array(size)
+    : array instanceof Uint16Array ? new Uint16Array(size)
+    : array instanceof Uint32Array ? new Uint32Array(size)
+    : array instanceof Uint8Array ? new Uint8Array(size)
+    : array instanceof Int8Array ? new Int8Array(size)
+    : array instanceof Int16Array ? new Int16Array(size)
+    : array instanceof Int32Array ? new Int32Array(size)
+    : array instanceof Uint8ClampedArray ? new Uint8ClampedArray(size)
+    : array instanceof Float64Array ? new Float64Array(size) : null;
+}
+
+function __weld404(THREE, root) {
+  const bits = new Float32Array(1);
+  const word = new Uint32Array(bits.buffer);
+  const done = new Set();
+  root.traverse(function (node) {
+    if (!(node.isMesh || node.isLine || node.isPoints)) return;
+    const geometry = node.geometry;
+    if (!geometry || !geometry.attributes || !geometry.attributes.position || done.has(geometry)) return;
+    done.add(geometry);
+    if (geometry.morphAttributes && Object.keys(geometry.morphAttributes).length) return;
+    const count = geometry.attributes.position.count;
+    const parts = [];
+    for (const name of Object.keys(geometry.attributes)) {
+      const attribute = geometry.attributes[name];
+      const shared = attribute.isInterleavedBufferAttribute ? attribute.data : null;
+      const array = shared ? shared.array : attribute.array;
+      const size = attribute.itemSize;
+      if (attribute.count !== count || !__like404(array, 0) || !(size >= 1)) return;
+      parts.push({ name: name, attribute: attribute, array: array, size: size,
+        stride: shared ? shared.stride : size, offset: shared ? attribute.offset : 0 });
+    }
+    const old = geometry.index ? geometry.index.array : null;
+    const length = old ? geometry.index.count : count;
+    if (old) for (let j = 0; j < length; j++) if (!(old[j] < count)) return;
+    let capacity = 16;
+    while (capacity < count * 2) capacity *= 2;
+    const mask = capacity - 1;
+    const table = new Int32Array(capacity).fill(-1);
+    const keep = new Uint32Array(count);
+    const remap = new Uint32Array(count);
+    let unique = 0;
+    for (let i = 0; i < count; i++) {
+      let h = 0x2545f491;
+      for (const part of parts) {
+        const base = i * part.stride + part.offset;
+        for (let k = 0; k < part.size; k++) {
+          bits[0] = part.array[base + k] + 0;
+          h = Math.imul(h ^ word[0], 0x9e3779b1);
+          h ^= h >>> 15;
+        }
+      }
+      h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+      h ^= h >>> 13;
+      let slot = h & mask;
+      for (;;) {
+        const found = table[slot];
+        if (found < 0) {
+          table[slot] = unique;
+          keep[unique] = i;
+          remap[i] = unique;
+          unique += 1;
+          break;
+        }
+        const first = keep[found];
+        let same = true;
+        for (const part of parts) {
+          const a = first * part.stride + part.offset;
+          const b = i * part.stride + part.offset;
+          for (let k = 0; k < part.size && same; k++) same = part.array[a + k] === part.array[b + k];
+          if (!same) break;
+        }
+        if (same) { remap[i] = found; break; }
+        slot = (slot + 1) & mask;
+      }
+    }
+    if (unique === count) return;
+    for (const part of parts) {
+      const out = __like404(part.array, unique * part.size);
+      for (let j = 0; j < unique; j++) {
+        const from = keep[j] * part.stride + part.offset;
+        for (let k = 0; k < part.size; k++) out[j * part.size + k] = part.array[from + k];
+      }
+      geometry.setAttribute(part.name, new THREE.BufferAttribute(out, part.size, part.attribute.normalized));
+    }
+    const index = unique > 65535 ? new Uint32Array(length) : new Uint16Array(length);
+    for (let j = 0; j < length; j++) index[j] = remap[old ? old[j] : j];
+    geometry.setIndex(new THREE.BufferAttribute(index, 1));
+  });
+}
+
 function __textures404(root) {
   const found = new Map();
   root.traverse(function (node) {
@@ -216,6 +338,7 @@ export default function generate(THREE) {
   const root = new THREE.Group();
   root.add(__asset404(THREE));
   if (__drawCalls404(root) > 200) __mergeByMaterial404(THREE, root);
+  if (__vertices404(root) > 250000) __weld404(THREE, root);
   __shrinkTextures404(THREE, root, 4100000);
   const box = new THREE.Box3().setFromObject(root);
   const size = box.getSize(new THREE.Vector3());
@@ -520,6 +643,18 @@ class Call:
     max_output_tokens: int
     text: dict[str, Any] | None = None
     estimate: float = 0.0
+    reserve_output: int = 0  # > 0: the budget holds this many output tokens instead of max_output_tokens (the request is unchanged)
+    hard: bool = False  # below the full limit: held at its full output cap and admitted against the limit itself (no SAFETY)
+    asks: tuple[float, ...] = ()  # below the full limit: what the budget holds for the gate asks that judge its module
+
+
+def sized_output(model: str, effort: str, patch_edit: bool, parent_tokens: float, cap: int) -> int:
+    """Below the full limit: the output tokens the budget holds for a module-writing call that rewrites a module of
+    `parent_tokens` tokens (a patch edit: a fixed amount), never more than the standard reserve for its output cap."""
+    standard = RESERVE_OUTPUT.get((model, cap), cap)
+    if model != SOL or effort not in SIZED_EXTRA:
+        return standard
+    return min(standard, PATCH_HELD[effort] if patch_edit else int(parent_tokens) + SIZED_EXTRA[effort])
 
 
 def extract_source(text: str) -> str | None:
@@ -582,17 +717,16 @@ class Pipeline:
         self.wrapper = WRAPPER
         self.closeup: list[dict[str, Any]] = []
         self.instructions = prompts.GENERATE_CHAIN
-        self.slant_routed = False  # True below when the photo shows a long thin object slanting across it
         try:
             if photo.slanted_long_object(image):  # a long thin object slanting across the photo keeps that slant (no calls)
                 self.instructions = prompts.GENERATE_CHAIN_SLANT
-                self.slant_routed = True
         except Exception:  # noqa: BLE001  the photo check only picks the system text; never let it cost a module
             pass
         self.astra_cap = ASTRA_MAX_OUTPUT
         self.patch_ratios: list[float] = []
         self.end_reserve = 0.0
         self.gate_notes = ""
+        self.cut = False  # below the full limit: True once a round is not sent at its planned model and effort (no tail)
         self.plan = StagePlan(drafts=(), steps=())
         self.salt = 0
 
@@ -669,6 +803,8 @@ class Pipeline:
         return merged if merged is not None else picked
 
     def fit_rest(self, base: list[Step], index: int, module: Candidate) -> list[Step]:
+        if LOW_BUDGET:
+            return self.fit_rest_low(base, index, module)
         rest = list(base[index:])
         chars = len(module.raw) * (1 + (MODULE_GROWTH - 1) * len(rest) / 9)
         size = chars / MODULE_CHARS_PER_TOKEN
@@ -711,6 +847,72 @@ class Pipeline:
             rest[i] = replace(rest[i], rewrites=((SOL, kind),))
         return rest
 
+    def fit_rest_low(self, base: Sequence[Step], index: int, module: Candidate) -> Sequence[Step]:
+        """fit_rest below the full limit. Moves, each made only while the rest of the plan does not fit: rounds 17-9 go
+        from xhigh to high (latest first); the gpt-6-astra steps of rounds 7, 5 and 2 go to xhigh (latest first); rounds
+        17-9 are dropped (latest first); rounds 8-5 go from gpt-6-astra or max to xhigh (latest first), then from xhigh
+        to high (latest first), then are dropped (latest first); rounds 4-2 go to xhigh, then to high. A step lowered to xhigh
+        falls back to high, one lowered to high has no fallback. A dropped step keeps no rewrite, so advance() sends
+        nothing for it; the current step is never dropped here (advance() sends it, at its fallback if need be, or
+        leaves it out when even that does not fit). The rest fits when, step by step at the expected round costs,
+        each rewrite fits under SAFETY at its sized reserve with its gate asks, and under the limit itself (less
+        HARD_ROOM) at its full output cap.
+        run_steps calls this before every round with the original plan, so a step dropped before one round can still
+        run at a later round if the spend allows."""
+        rest = list(base[index:])
+        chars = len(module.raw) * (1 + (MODULE_GROWTH - 1) * len(rest) / 9)
+        size = chars / MODULE_CHARS_PER_TOKEN
+        ratio = min(1.0, max(PATCH_FLOOR, sum(self.patch_ratios) / len(self.patch_ratios))) if self.patch_ratios else PATCH_PRIOR
+        usable = CREDIT_LIMIT * (1 - SAFETY) - self.end_reserve
+        ceiling = CREDIT_LIMIT * (1 - HARD_ROOM)
+        text = int(len(self.instructions) + chars + len(prompts.REWRITE_PATCH) + 400)
+        costs = {**ROUND_COST, **LOW_ROUND_COST}
+        asks_by_views = {views: self.gate_reserve(views) for views in {step.gate_views for step in rest}}
+
+        def rewrite_cost(step: Step) -> float:
+            model, effort = step.rewrites[0]
+            reasoning, other = costs.get((model, effort), costs[(SOL, "xhigh")])
+            weights = PRICING["models"][model]
+            return (weights["input_credits_per_token"] * (other + size)
+                    + weights["output_credits_per_token"] * (reasoning + size * (ratio if step.patch else 1.0)))
+
+        def fits() -> bool:
+            spent = self.budget.credits
+            for step in rest:
+                if not step.rewrites:
+                    continue
+                model, effort = step.rewrites[0]
+                cap = self.astra_cap if model == ASTRA else EFFORT_MAX_OUTPUT.get(effort, GENERATE_MAX_OUTPUT)
+                asks = sum(asks_by_views[step.gate_views])
+                held = exact_case(model, text, 7, sized_output(model, effort, step.patch, size, cap))
+                if spent + held + asks > usable or spent + exact_case(model, text, 7, cap) > ceiling:
+                    return False
+                spent += rewrite_cost(step)
+                if spent + asks > usable:
+                    return False
+                spent += step.gate_views * SELECT_CALL_CREDITS
+            return True
+
+        at = lambda steps: [k - index for k in steps if index <= k < index + len(rest)]  # step indexes -> rest positions
+        moves = ([("high", i) for i in at(LATE_STEPS)] + [("xhigh", i) for i in at(ASTRA_STEPS) if rest[i].rewrites[:1]
+                  and rest[i].rewrites[0][0] == ASTRA] + [("drop", i) for i in at(LATE_STEPS) if i]
+                 + [("xhigh", i) for i in at(MID_STEPS)] + [("high", i) for i in at(MID_STEPS)]
+                 + [("drop", i) for i in at(MID_STEPS) if i]
+                 + [("xhigh", i) for i in at(EARLY_STEPS)] + [("high", i) for i in at(EARLY_STEPS)])
+        for kind, i in moves:
+            if fits():
+                break
+            if not rest[i].rewrites:
+                continue
+            now = rest[i].rewrites[0]
+            if kind == "drop":
+                rest[i] = replace(rest[i], rewrites=())
+            elif kind == "xhigh" and (now[0] == ASTRA or now == (SOL, "max")):
+                rest[i] = replace(rest[i], rewrites=((SOL, "xhigh"),), fallback=(SOL, "high"))
+            elif kind == "high" and now in ((SOL, "xhigh"), (SOL, "max")) or kind == "high" and now[0] == ASTRA:
+                rest[i] = replace(rest[i], rewrites=((SOL, "high"),), fallback=None)
+        return rest
+
     def draft_notes_each(self, pool: ThreadPoolExecutor, by: dict[str, Candidate], chosen: list[str], offset: int) -> dict[str, dict]:
         image = lambda b: {"type": "input_image", "image_url": data_url(b), "detail": "high"}
         calls = [Call(CRITIQUE_ID + offset + 1 + k, SOL, prompts.DRAFT_NOTES_SYSTEM,
@@ -739,14 +941,28 @@ class Pipeline:
             {"type": "input_text", "text": prompts.JUDGE_USER.format(angle_desc=angle)}], GATE_EFFORT, max_output,
             text=prompts.judge_schema())
 
+    def gate_reserve(self, views: int = 2) -> tuple[float, ...]:
+        """Below the full limit: what the budget holds for the asks of one gate (their size does not depend on the
+        renders): each at its full output cap GATE_LOW_MAX_OUTPUT."""
+        return tuple(self.worst(self.ask_call(0, b"", b"", angle, GATE_LOW_MAX_OUTPUT)) for angle in GATE_ANGLES[:views])
+
     def judge_pick(self, pool: ThreadPoolExecutor, parent: Candidate, child: Candidate, request_id: int, index: int = 0,
                    views: int = 2, max_output: int = GATE_MAX_OUTPUT) -> bool:
         if len(parent.shots) < 2 or len(child.shots) < 2:
             return False
+        if LOW_BUDGET:  # below the full limit a gate ask is capped lower
+            max_output = min(max_output, GATE_LOW_MAX_OUTPUT)
         asks = ((parent.shots[0], child.shots[0], GATE_ANGLES[0], True),
                 (child.shots[1], parent.shots[1], GATE_ANGLES[1], False))[:views]
         calls = [self.ask_call(request_id + offset, first, second, angle, max_output)
                  for offset, (first, second, angle, _) in enumerate(asks)]
+        # below the full limit, all asks or none: they must fit at their full output cap, under SAFETY and under the
+        # limit itself (at the full limit each ask is admitted on its own)
+        if LOW_BUDGET and not (self.budget.allows([self.worst(call) for call in calls])
+                               and self.budget.allows_hard([self.worst(call, call.max_output_tokens) for call in calls])):
+            self.gate_notes = ""
+            self.cut = True
+            return False
         gaps = []
         notes = []
         for (_, _, angle, parent_first), reply in zip(asks, self.run_stage(pool, calls), strict=True):
@@ -761,18 +977,49 @@ class Pipeline:
         self.gate_notes = gate_notes(notes, kept)
         return kept
 
-    def fits(self, call: Call) -> bool:
+    def worst(self, call: Call, output: int = 0) -> float:
+        """The call's worst-case credits as the budget holds them, or at `output` output tokens when given. A held reserve
+        (never above the output cap) or an explicit output count is costed exactly as given; otherwise the standard
+        reserve for the output cap."""
         text_chars = len(call.instructions) + sum(len(c.get("text", "")) for c in call.content)
         images = sum(1 for c in call.content if c["type"] == "input_image")
-        return self.budget.allows([worst_case(call.model, text_chars, images, call.max_output_tokens)])
+        if output or call.reserve_output:
+            return exact_case(call.model, text_chars, images, output or min(call.reserve_output, call.max_output_tokens))
+        return worst_case(call.model, text_chars, images, call.max_output_tokens)
+
+    def fits(self, call: Call, held: tuple[float, ...] = (), asks: tuple[float, ...] = ()) -> bool:
+        """Whether the call fits under SAFETY next to `held` (calls already admitted for the same round), with room kept
+        for `asks` (the gate asks that will judge its module)."""
+        return self.budget.allows([*held, self.worst(call)], keep_calls=len(asks), keep_credits=sum(asks))
+
+    def fits_hard(self, call: Call, full: tuple[float, ...] = ()) -> bool:
+        """Below the full limit: whether run_stage's full-cap check sends the call after the calls before it in its batch,
+        whose worst cases at their full output cap are `full`. At the full limit there is no such check."""
+        return not LOW_BUDGET or self.budget.allows_hard([*full, self.worst(call, call.max_output_tokens)])
+
+    def under_limit(self, calls: Sequence[Call]) -> tuple[bool, ...]:
+        """Below the full limit: whether each call's worst case at its full output cap, with those of the calls before it
+        in the batch that pass, fits under the limit itself (less HARD_ROOM). At the full limit there is no such check."""
+        if not LOW_BUDGET:
+            return (True,) * len(calls)
+        full = []
+        sendable = []
+        for call in calls:
+            cost = self.worst(call, call.max_output_tokens)
+            sendable.append(self.budget.allows_hard([*full, cost]))
+            if sendable[-1]:
+                full.append(cost)
+        return tuple(sendable)
 
     def run_stage(self, pool: ThreadPoolExecutor, calls: list[Call]) -> list[Response | None]:
+        """Admits each call at what the budget holds for it (under SAFETY; a `hard` call at its full output cap, under the
+        limit itself) and, below the full limit, only if the full-cap check passes, so that a call that writes more than
+        was held for it still stays under the limit; a call that is not admitted gets no reply."""
         admitted: list[Call | None] = []
-        for call in calls:
-            text_chars = len(call.instructions) + sum(len(c.get("text", "")) for c in call.content)
-            images = sum(1 for c in call.content if c["type"] == "input_image")
-            call.estimate = worst_case(call.model, text_chars, images, call.max_output_tokens)
-            admitted.append(call if self.budget.reserve(call.estimate) else None)
+        for call, sendable in zip(calls, self.under_limit(calls), strict=True):
+            call.estimate = self.worst(call)
+            reserve = self.budget.reserve_hard if call.hard else self.budget.reserve
+            admitted.append(call if sendable and reserve(call.estimate) else None)
         futures = [pool.submit(self._dispatch, call) if call is not None else None for call in admitted]
         return [future.result() if future is not None else None for future in futures]
 
@@ -803,8 +1050,8 @@ class Pipeline:
             if not any(sign in str(error).lower() for sign in CREDENTIAL_SIGNS):
                 raise
             raise CallFailed(f"call {call.request_id}: {error}") from error
-        finally:
-            self.budget.settle(call.estimate, call.model, usage)
+        finally:  # a call held below its output cap is charged at that cap when its reply carries no usage
+            self.budget.settle(call.estimate, call.model, usage, self.worst(call, call.max_output_tokens) if call.reserve_output else None)
 
     def _create(self, request_id: int, params: dict[str, Any]) -> Response:
         waits = iter(OVERLOAD_WAITS)
@@ -842,6 +1089,17 @@ class Pipeline:
             call.instructions = prompts.patch_instructions(self.instructions)
         else:
             call.instructions = prompts.rewrite_instructions(self.instructions)
+        if LOW_BUDGET:  # held at the parent module's size plus an allowance; the request keeps its output cap
+            call.reserve_output = sized_output(model, effort, patch_edit, len(parent.raw) / MODULE_CHARS_PER_TOKEN,
+                                               call.max_output_tokens)
+        return call
+
+    def vertex_call(self, request_id: int, raw: str, count: int) -> Call:
+        """The repair of a module rejected only for its vertex count: SEARCH/REPLACE edits of that module (the patch
+        rounds' reply format and system text) at VERTEX_EFFORT, quoting the validator's count and the cap."""
+        call = self.module_call(request_id, SOL, VERTEX_EFFORT, [
+            {"type": "input_text", "text": prompts.vertex_repair(count, VERTEX_LIMIT, VERTEX_GOAL, raw)}])
+        call.instructions = prompts.patch_instructions(self.instructions)
         return call
 
     def render_module(self, name: str, source: str, raw: str = "") -> Candidate | tuple[str, str]:
@@ -859,6 +1117,7 @@ class Pipeline:
                 bases: dict[int, str] | None = None, hold: list[float] | None = None) -> list[Candidate | None]:
         results: list[Candidate | None] = [None] * len(calls)
         rejected: list[tuple[int, str, str]] = []
+        waiting = []  # below the full limit: the gate asks held for the modules of this batch that rendered
         for index, reply in enumerate(self.run_stage(pool, calls)):
             if reply is not None and bases is not None and index in bases:
                 applied = patch.apply(bases[index], reply.output_text, extract_source)
@@ -873,15 +1132,31 @@ class Pipeline:
             if isinstance(outcome, Candidate):
                 outcome.notes = reply.output_text.split("```")[0].strip()[:2000]
                 results[index] = outcome
+                waiting += calls[index].asks
             else:
                 rejected.append((index, raw, outcome[1]))
         if self.renderer.over(CHAIN_ROOM):
             rejected = []
-        repairs = [
+        repairs = [  # a module over the vertex cap and nothing else gets edits that lower its vertex count (vertex_call)
+            self.vertex_call(calls[index].request_id + REPAIR_OFFSET, raw, vertex_count(errors)) if vertex_count(errors) else
             self.module_call(calls[index].request_id + REPAIR_OFFSET, SOL, calls[index].effort, [
                 {"type": "input_text", "text": prompts.REPAIR.format(errors=errors, source=raw)}])
             for index, raw, errors in rejected
         ]
+        if LOW_BUDGET:  # each repair is held as what it writes: a full repair writes the whole module again (held at the
+            # rejected module's size plus an allowance); a vertex repair (vertex_call) is a patch edit (held as patch edits
+            # are). A repair is sent only with room left for the gate asks of every module of this batch still to be
+            # judged, its own included
+            held = [*waiting]
+            sent = []
+            for item, repair in zip(rejected, repairs, strict=True):
+                repair.reserve_output = sized_output(repair.model, repair.effort, bool(vertex_count(item[2])),
+                                                     len(item[1]) / MODULE_CHARS_PER_TOKEN, repair.max_output_tokens)
+                need = calls[item[0]].asks
+                if self.fits(repair, tuple(held), need) and self.fits_hard(repair):
+                    held += [self.worst(repair), *need]
+                    sent.append((item, repair))
+            rejected, repairs = [item for item, _ in sent], [repair for _, repair in sent]
         if hold is not None:  # a tail round: a repair only while it and the round's gate asks fit, end reserve and kept calls left
             admitted: list[tuple[tuple[int, str, str], Call]] = []
             for item, call in zip(rejected, repairs, strict=True):
@@ -889,8 +1164,12 @@ class Pipeline:
                                       keep_credits=self.end_reserve):
                     admitted.append((item, call))
             rejected, repairs = [item for item, _ in admitted], [call for _, call in admitted]
-        for (index, _, _), reply in zip(rejected, self.run_stage(pool, repairs), strict=True):
-            raw = extract_source(reply.output_text) if reply is not None else None
+        for (index, rejected_raw, errors), reply in zip(rejected, self.run_stage(pool, repairs), strict=True):
+            if reply is not None and vertex_count(errors):  # SEARCH/REPLACE edits of the rejected module, as in a patch round
+                applied = patch.apply(rejected_raw, reply.output_text, extract_source)
+                raw = applied.code if applied.code is not None and _EXPORT.search(applied.code) else None
+            else:
+                raw = extract_source(reply.output_text) if reply is not None else None
             if raw is not None:
                 outcome = self.render_module(names[index], self.wrap(raw), raw)
                 if isinstance(outcome, Candidate):
@@ -1002,24 +1281,13 @@ class Pipeline:
                 "written here, letter by letter (keep unusual spellings), in the same place, colour, style and size, and keep all "
                 "of it in every version of the module; never drop text that another version had.\n" + "\n".join(lines))
 
-    def read_class(self, pool: ThreadPoolExecutor) -> str:
-        """Object-class read: one Sol call on the photo alone, at the select calls' effort and output cap. "hard" for a
-        device or electronics, a musical instrument, a vehicle or a hand tool, else "soft"; "soft" too when the call does
-        not fit the budget, the reply is not complete or it cannot be read."""
-        content = [{"type": "input_text", "text": prompts.CLASS_USER}, self.target]
-        call = Call(CLASS_READ_ID, SOL, prompts.CLASS_SYSTEM, content, SELECT_EFFORT, SELECT_MAX_OUTPUT, text=prompts.class_schema())
-        try:
-            reply = self.run_stage(pool, [call])[0]
-            found = json.loads(reply.output_text)["class"] if reply is not None else "soft"
-        except (ValueError, TypeError, KeyError, AttributeError):
-            return "soft"
-        return "hard" if found == "hard" else "soft"
-
     def run_stages(self, plan: StagePlan) -> str:
         self.plan = plan
         self.renderer.cap = plan.render_cap
         self.wrapper = chain_wrapper(plan.fill)
         self.end_reserve = 2 * worst_case(SOL, 4000, 11, SELECT_MAX_OUTPUT)
+        if LOW_BUDGET and plan.draft_keep <= 1:
+            self.end_reserve = 0.0  # one survivor: the final select never runs, so below the full limit nothing is held for it
         closeup = object_closeup(self.image)
         if closeup is not None:
             self.closeup = [{"type": "input_image", "image_url": data_url(closeup), "detail": "high"}]
@@ -1027,12 +1295,6 @@ class Pipeline:
             block = self.read_text(pool)  # every module-writing call gets the photo's text, letter by letter
             if block:
                 self.instructions = self.instructions + block
-            # the short guide on which differences matter most (the end of the nudges of rounds 3 and 5, set in versions.py)
-            # stays only for a "soft" object: a long thin object slanting across the photo (no class read then) or a
-            # device, instrument, vehicle or hand tool runs every step without it
-            if self.slant_routed or self.read_class(pool) == "hard":
-                plan = self.plan = replace(plan, steps=tuple(replace(step, nudge=step.nudge.removesuffix(prompts.PLAYBOOK))
-                                                             for step in plan.steps))
             routed = list(plan.steps)
             calls = [self.module_call(DRAFT_ID + i, draft.model, draft.effort, [], draft.start)
                      for i, draft in enumerate(plan.drafts)]
@@ -1088,6 +1350,8 @@ class Pipeline:
         and run exactly as without it. A round runs only while the chain renders are under CHAIN_ROOM, no survivor is
         flagged by the stretch checks, and its rewrites and all its gate asks fit the budget at their worst case with the
         end reserve and TAIL_KEEP_CALLS calls kept; else the tail ends. A flagged rewrite is never kept."""
+        if LOW_BUDGET and self.cut:
+            return survivors  # below the full limit the tail runs only when every round went out as planned
         for number, step in enumerate(self.plan.tail):
             index = len(self.plan.steps) + number
             if self.renderer.over(CHAIN_ROOM) or any(_flagged(candidate.raw) for candidate in survivors):
@@ -1099,7 +1363,7 @@ class Pipeline:
                 extra = (self.gate_notes if "gate" in step.info else "") + step.nudge  # notes, then the step's own line
                 call = self.rewrite_call(request_id, *step.rewrites[0], parent, "", extra, step.patch)
                 call.max_output_tokens = TAIL_MAX_OUTPUT
-                if step.fallback and not self.fits(call):
+                if step.fallback and not (self.fits(call) and self.fits_hard(call)):
                     call = self.rewrite_call(request_id, *step.fallback, parent, "", extra, step.patch)
                     call.max_output_tokens = TAIL_MAX_OUTPUT
                 if step.patch:
@@ -1110,6 +1374,8 @@ class Pipeline:
             if not self.budget.allows([*(estimate(call) for call in calls), *asks], keep_calls=TAIL_KEEP_CALLS,
                                       keep_credits=self.end_reserve):
                 break
+            if LOW_BUDGET and not self.budget.allows_hard([*(self.worst(call, call.max_output_tokens) for call in calls), *asks]):
+                break  # below the full limit the round's rewrites and asks must also fit at their full output caps
             children = self.modules(pool, calls, [f"r{index}.{position}.0" for position in range(len(survivors))],
                                     bases if step.patch else None, hold=asks)
             kept = list(survivors)
@@ -1134,10 +1400,17 @@ class Pipeline:
             return winner
         for request_id, text in ((9790, 'In this step change only how the proportions are made. The module scales the whole object, or the group that holds it, by different amounts along different axes. Remove that scale and build the same proportions into the parts by changing the numbers that define them: the size arguments of each geometry (widths, heights, depths, radii, lengths), the points of profiles, shapes and paths, and the positions of the parts. Do not move the stretch into another scale: no scale.set, scale.x, scale.y, scale.z or geometry.scale with different values along different axes for this. Keep every other part, color and material as it is.'), (9791, "This step has one job. The module stretches the whole object, or the group that holds all of it, with a scale that differs between the axes (a scale.set with unequal values, or a scale.x, scale.y or scale.z set on that object). Remove that scale and give the object the same final proportions through the parts themselves:\n1. Work out the factor the stretch applies along X, along Y and along Z.\n2. Change every part's own size parameters by those factors: widths, heights and depths, radii and lengths, profile and path points, extrusion depths.\n3. Move every part by the same factors: multiply each position along X, Y and Z, nested groups and instances included.\n4. For a rotated part, apply the factors along the object's axes, not along the part's own axes.\n5. Use no scale call with different values along different axes for this, on any object or geometry.\nThen check the renders against the target: the overall width, height and depth must match it as before. Keep every color, material, texture, count and detail, and the structure of the code, exactly as they are; change only the numbers this needs.")):
             call = self.rewrite_call(request_id, SOL, "xhigh", winner, "", " " + text)
-            text_chars = len(call.instructions) + sum(len(c.get("text", "")) for c in call.content)
-            images = sum(1 for c in call.content if c["type"] == "input_image")
-            if not self.budget.allows([worst_case(call.model, text_chars, images, call.max_output_tokens)], keep_calls=2):
-                break  # the end reserve is released for these calls, 2 calls kept
+            if LOW_BUDGET:
+                # below the full limit no room is kept for this call: it is held at its full output cap and sent only if that
+                # fits under the limit itself; when it does not, unflagged() in run_stages picks the module that ships
+                call.reserve_output, call.hard = call.max_output_tokens, True
+                if not self.budget.allows_hard([self.worst(call)], keep_calls=2):
+                    break  # 2 calls kept, as at the full limit
+            else:
+                text_chars = len(call.instructions) + sum(len(c.get("text", "")) for c in call.content)
+                images = sum(1 for c in call.content if c["type"] == "input_image")
+                if not self.budget.allows([worst_case(call.model, text_chars, images, call.max_output_tokens)], keep_calls=2):
+                    break  # the end reserve is released for these calls, 2 calls kept
             fixed = self.modules(pool, [call], [f"fx{request_id}"])[0]
             if fixed is not None and not stretches_whole_object(fixed.raw) and not stretches_by_edits(fixed.raw) and \
                     _nonuniform_scales(fixed.raw) <= _nonuniform_scales(winner.raw):
@@ -1192,20 +1465,33 @@ class Pipeline:
         select_id = SELECT_ID + 10 * (index + 1)
         calls, names, owners = [], [], []
         bases: dict[int, str] = {}
+        asks = tuple(self.gate_reserve(step.gate_views)) if LOW_BUDGET else ()  # at the full limit no room is kept for them
+        held = []  # below the full limit: the rewrites this round has admitted, each with its gate asks
+        full = []  # below the full limit: their full-cap worst cases
         for position, parent in enumerate(survivors):
             focus = step.focus[position % len(step.focus)] if step.focus else ""
             for number, (model, effort) in enumerate(step.rewrites):
                 request_id = REWRITE_BASE * (index + 1) + 10 * position + number
                 extra = (self.gate_notes if "gate" in step.info else "") + step.nudge  # notes, then the step's own line
                 call = self.rewrite_call(request_id, model, effort, parent, focus, extra, step.patch)
-                if step.fallback and not self.fits(call):
+                if step.fallback and not (self.fits(call, tuple(held), asks) and self.fits_hard(call, tuple(full))):
                     call = self.rewrite_call(request_id, *step.fallback, parent, focus, extra, step.patch)
+                if LOW_BUDGET:
+                    if not (self.fits(call, tuple(held), asks) and self.fits_hard(call, tuple(full))):
+                        continue  # a rewrite is sent only with room left for the asks of the gate that judges it
+                    held += [self.worst(call), *asks]
+                    full.append(self.worst(call, call.max_output_tokens))
+                    call.asks = asks
                 if step.patch:
                     bases[len(calls)] = parent.raw
                 calls.append(call)
                 names.append(f"r{index}.{position}.{number}")
                 owners.append(position)
+        sent = self.budget.calls
         children = self.modules(pool, calls, names, bases if step.patch else None)
+        if LOW_BUDGET and (self.budget.calls == sent or any((one.model, one.effort) not in self.plan.steps[index].rewrites
+                                                             for one in calls)):
+            self.cut = True  # dropped, not admitted, lowered by the planner or sent at its fallback
         for owner, child in zip(owners, children, strict=True):
             if child is not None:
                 child.parent = survivors[owner]
@@ -1303,6 +1589,20 @@ def code_changes(old: str, new: str, limit: int = 10) -> str:
     if len(lines) > limit:
         shown.append(f"  ... and {len(lines) - limit} more changed lines")
     return "\n".join(shown) if shown else "  (no code change)"
+
+
+def vertex_count(errors: str) -> int:
+    """The validator's vertex count when it rejected a module for that alone (VERTEX_LIMIT_EXCEEDED is its only failure),
+    else 0. The validator counts after the wrapper has merged identical vertices."""
+    try:
+        found = json.loads(errors)
+        rules = {str(failure["rule"]) for failure in found["failures"]}
+        count = (found.get("metrics") or {}).get("vertices")
+        if not isinstance(count, int):
+            count = int(str(found["failures"][0]["detail"]).split(">")[0].strip())
+    except (ValueError, TypeError, KeyError, AttributeError, IndexError):
+        return 0
+    return count if rules == {"VERTEX_LIMIT_EXCEEDED"} and count > VERTEX_LIMIT else 0
 
 
 def estimate(call: Call) -> float:

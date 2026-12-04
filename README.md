@@ -1,7 +1,7 @@
 # Photo-guided Three.js models
 
 The miner builds a single draft through the competition witness, checks its renders against the prompt photo and
-improves it round after round, keeping a change only when the renders get closer, within the per-prompt limits.
+improves it round after round with welded part joins, keeping a change only when the renders get closer.
 
 Entry point: `main.py` -> `async generate(image, seed, witness) -> str | None`. The plan is in `miner404/versions.py`.
 
